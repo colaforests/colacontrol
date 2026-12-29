@@ -1,0 +1,293 @@
+# ColaControl Station v0.1  -  Cola Forests  -  colaforests.com
+# One ESP32 reads the tent, shows it on a screen, and switches two plug-in devices.
+# NOT YET TESTED ON HARDWARE. Low voltage only: this board never touches wall power.
+#
+# Wiring (ESP32 DevKit, WROOM module)
+#   I2C sensors   SDA=GPIO21  SCL=GPIO22  3V3  GND   (SCD41, SHT31, BH1750, MLX90614)
+#   Soil probes   A=GPIO32  B=GPIO33      3V3  GND
+#   Water temp    DATA=GPIO13             3V3  GND   (4.7k resistor from DATA to 3V3)
+#   Leak sensor   S=GPIO14                3V3  GND
+#   Auto button   GPIO19 to GND
+#   Screen        CLK=GPIO18 MOSI=GPIO23 CS=GPIO25 DC=GPIO26 RST=GPIO27  5V GND
+
+substitutions:
+  # Give each plug a fixed address on your router. Then replace the capital letters below
+  # with that address, starting with http and the two slashes.
+  exhaust_plug: "YOUR-FAN-PLUG-ADDRESS/switch/kauf_plug"
+  humidifier_plug: "YOUR-HUMIDIFIER-PLUG-ADDRESS/switch/kauf_plug"
+
+esphome:
+  name: colacontrol
+  friendly_name: ColaControl
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "ColaControl Setup"
+    password: !secret fallback_password
+
+captive_portal:
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+web_server:
+  port: 80
+  local: true
+  auth:
+    type: digest
+    username: grower
+    password: !secret web_password
+
+http_request:
+  verify_ssl: false
+  timeout: 4s
+
+i2c:
+  sda: GPIO21
+  scl: GPIO22
+  frequency: 50kHz   # slow on purpose: long wires, and the leaf sensor needs under 100kHz
+
+one_wire:
+  - platform: gpio
+    pin: GPIO13
+
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO23
+
+# ---------- settings you can change from the web page ----------
+number:
+  - platform: template
+    name: "Max temperature"
+    id: max_temp
+    unit_of_measurement: "°C"
+    min_value: 15
+    max_value: 40
+    step: 0.5
+    initial_value: 28
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: "Max humidity"
+    id: max_rh
+    unit_of_measurement: "%"
+    min_value: 30
+    max_value: 90
+    step: 1
+    initial_value: 65
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: "Min humidity"
+    id: min_rh
+    unit_of_measurement: "%"
+    min_value: 20
+    max_value: 80
+    step: 1
+    initial_value: 45
+    optimistic: true
+    restore_value: true
+
+switch:
+  - platform: template
+    name: "Auto mode"
+    id: auto_mode
+    optimistic: true
+    restore_mode: ALWAYS_OFF   # after a power cut, a person turns it back on
+
+# ---------- sensors ----------
+sensor:
+  - platform: sht3xd
+    address: 0x44
+    update_interval: 30s
+    temperature:
+      name: "Canopy temperature"
+      id: air_temp
+      filters:
+        - timeout: 120s        # goes blank if the sensor dies
+    humidity:
+      name: "Canopy humidity"
+      id: air_rh
+      filters:
+        - timeout: 120s
+  - platform: scd4x
+    co2:
+      name: "CO2"
+      id: co2
+    update_interval: 60s
+  - platform: mlx90614
+    ambient:
+      name: "Leaf sensor body"
+    object:
+      name: "Leaf temperature"
+      id: leaf_temp
+    update_interval: 30s
+  - platform: bh1750
+    name: "Light at canopy"
+    id: lux
+    address: 0x23
+    update_interval: 30s
+  - platform: adc
+    pin: GPIO32
+    name: "Soil A"
+    id: soil_a
+    attenuation: 12db
+    update_interval: 60s
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    filters:
+      - calibrate_linear:      # replace with YOUR readings: probe in dry air, then in water
+          - 2.80 -> 0
+          - 1.20 -> 100
+      - clamp:
+          min_value: 0
+          max_value: 100
+  - platform: adc
+    pin: GPIO33
+    name: "Soil B"
+    id: soil_b
+    attenuation: 12db
+    update_interval: 60s
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    filters:
+      - calibrate_linear:
+          - 2.80 -> 0
+          - 1.20 -> 100
+      - clamp:
+          min_value: 0
+          max_value: 100
+  - platform: dallas_temp
+    name: "Water temperature"
+    id: water_temp
+    update_interval: 60s
+  - platform: template
+    name: "Leaf VPD"
+    id: vpd
+    unit_of_measurement: "kPa"
+    accuracy_decimals: 2
+    update_interval: 30s
+    lambda: |-
+      // How hard the air pulls water from the leaf (Tetens equation, kPa).
+      auto svp = [](float t) { return 0.6108f * expf(17.27f * t / (t + 237.3f)); };
+      float t = id(air_temp).state, rh = id(air_rh).state, leaf = id(leaf_temp).state;
+      if (isnan(t) || isnan(rh)) return NAN;
+      if (isnan(leaf)) leaf = t;
+      return svp(leaf) - svp(t) * rh / 100.0f;
+
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: GPIO14
+      mode: INPUT_PULLDOWN     # this sensor goes HIGH when wet
+    name: "Water on floor"
+    id: leak
+    device_class: moisture
+    filters:
+      - delayed_on: 1s
+  - platform: gpio
+    pin:
+      number: GPIO19
+      mode: INPUT_PULLUP
+      inverted: true
+    id: auto_button
+    filters:
+      - delayed_on: 30ms
+    on_press:
+      - switch.toggle: auto_mode
+
+text_sensor:
+  - platform: template
+    name: "Status"
+    id: status_text
+
+# ---------- the brain: runs once a minute ----------
+globals:
+  - id: fan_on
+    type: bool
+    initial_value: "false"
+  - id: mist_on
+    type: bool
+    initial_value: "false"
+
+interval:
+  - interval: 60s
+    startup_delay: 30s
+    then:
+      - lambda: |-
+          float t = id(air_temp).state, rh = id(air_rh).state;
+          if (isnan(t) || isnan(rh)) {
+            // Lost the canopy sensor: vent the tent and stop adding water.
+            id(fan_on) = true;
+            id(mist_on) = false;
+            id(status_text).publish_state("SENSOR LOST");
+            return;
+          }
+          if (t > id(max_temp).state || rh > id(max_rh).state) id(fan_on) = true;
+          else if (t < id(max_temp).state - 1.0f && rh < id(max_rh).state - 4.0f) id(fan_on) = false;
+          if (rh < id(min_rh).state) id(mist_on) = true;
+          else if (rh > id(min_rh).state + 4.0f) id(mist_on) = false;
+          if (id(fan_on) || id(leak).state) id(mist_on) = false;
+          id(status_text).publish_state(id(leak).state ? "WATER ON FLOOR" : id(fan_on) ? "VENTING" : id(mist_on) ? "MISTING" : "STEADY");
+      - if:
+          condition:
+            switch.is_on: auto_mode
+          then:
+            - http_request.post:
+                url: !lambda 'return std::string("${exhaust_plug}") + (id(fan_on) ? "/turn_on" : "/turn_off");'
+            - http_request.post:
+                url: !lambda 'return std::string("${humidifier_plug}") + (id(mist_on) ? "/turn_on" : "/turn_off");'
+
+# ---------- the screen ----------
+font:
+  - file: "gfonts://Montserrat@700"
+    id: f_big
+    size: 34
+    glyphs: "0123456789.-%°C "
+  - file: "gfonts://Montserrat@500"
+    id: f_small
+    size: 15
+
+color:
+  - id: green
+    hex: 3CDA5B
+  - id: red
+    hex: FF5A4A
+  - id: grey
+    hex: A8B0AA
+
+display:
+  - platform: mipi_spi
+    model: ILI9341
+    cs_pin: GPIO25
+    dc_pin: GPIO26
+    reset_pin: GPIO27
+    rotation: 90
+    update_interval: 5s
+    lambda: |-
+      auto big = [&](int x, int y, const char *label, const char *fmt, float v) {
+        it.print(x, y, id(f_small), id(grey), label);
+        if (isnan(v)) it.print(x, y + 16, id(f_big), id(red), "--");
+        else it.printf(x, y + 16, id(f_big), Color::WHITE, fmt, v);
+      };
+      it.fill(Color::BLACK);
+      it.print(10, 6, id(f_small), id(green), "COLACONTROL");
+      it.print(310, 6, id(f_small), id(auto_mode).state ? id(green) : id(grey), TextAlign::TOP_RIGHT, id(auto_mode).state ? "AUTO" : "WATCH ONLY");
+      big(10, 32, "Air", "%.1f°C", id(air_temp).state);
+      big(170, 32, "Humidity", "%.0f%%", id(air_rh).state);
+      big(10, 96, "Leaf VPD kPa", "%.2f", id(vpd).state);
+      big(170, 96, "CO2 ppm", "%.0f", id(co2).state);
+      it.printf(10, 162, id(f_small), Color::WHITE, "Soil A %.0f%%   Soil B %.0f%%   Water %.1f°C", id(soil_a).state, id(soil_b).state, id(water_temp).state);
+      it.printf(10, 184, id(f_small), Color::WHITE, "Leaf %.1f°C   Light %.0f lx", id(leaf_temp).state, id(lux).state);
+      bool bad = id(leak).state || isnan(id(air_temp).state);
+      it.print(10, 212, id(f_small), bad ? id(red) : id(green), id(status_text).state.c_str());
