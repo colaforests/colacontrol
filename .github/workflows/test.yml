@@ -1,0 +1,10 @@
+name: tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  brain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: c++ -std=c++17 -Wall -Wextra -Werror -I. tests/test_brain.cpp -o /tmp/t && /tmp/t
