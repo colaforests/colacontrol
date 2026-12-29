@@ -4,7 +4,7 @@ One small box that watches a grow tent and runs the fan and humidifier. It works
 
 A [Cola Forests](https://colaforests.com/pages/colacontrol) build. See the 3D tent, the parts list and prices on that page.
 
-> **Status: design stage.** The firmware compiles on ESPHome 2026.10.2. It has not been run on real hardware, and the 3D parts have not been printed yet. We are building it on video.
+> **Status: v0.2, design stage.** The firmware compiles on ESPHome 2026.10.2 and its rules pass 38 automated checks. It has not been run on real hardware, and the 3D parts have not been printed yet. We are building it on video.
 
 ## What it does
 
@@ -13,7 +13,21 @@ A [Cola Forests](https://colaforests.com/pages/colacontrol) build. See the 3D te
 - Shows it all on a 2.8 inch screen and a local web page
 - Turns on the exhaust fan when the tent is too hot or too humid
 - Turns on the humidifier when it is too dry, but never while venting or when the floor is wet
-- If the canopy sensor stops answering, it runs the fan and stops the humidifier
+- Shows Fahrenheit or Celsius
+
+## What it protects against
+
+| Problem | What it does |
+|---|---|
+| Canopy sensor lost, or giving impossible numbers | Fan on, humidifier off |
+| Water on the floor | Humidifier off until the floor has been dry for 10 minutes |
+| Still too dry after 15 minutes of mist (empty tank?) | Stops, rests 30 minutes, raises an alarm |
+| More than 5 C over your limit for 10 minutes | TOO HOT alarm |
+| Limits set so close the fan and mist would fight | Never mists, asks you to check settings |
+| A smart plug misses 3 commands in a row | PLUG OFFLINE alarm |
+| Restart or power cut | Sends the humidifier an off command, auto mode stays off |
+
+It cannot switch off a plug it cannot reach. If Wi-Fi drops while the humidifier is on, the humidifier stays on. Use one that shuts itself off when empty.
 
 Auto mode is always off after a power cut, until you turn it back on.
 
@@ -28,10 +42,20 @@ Auto mode is always off after a power cut, until you turn it back on.
 | Leak sensor | 14 |
 | Auto button | 19 to GND |
 
+## Test the rules
+
+All the decisions live in `cola_brain.h`, with no hardware needed to test them:
+
+```
+c++ -std=c++17 -Wall -Wextra -I. tests/test_brain.cpp -o /tmp/t && /tmp/t
+```
+
+You can also [try them in your browser](https://colaforests.com/pages/colacontrol).
+
 ## Install
 
 1. Install [ESPHome](https://esphome.io).
-2. Copy `secrets.example.yaml` to `secrets.yaml` and fill it in.
+2. Copy `secrets.example.yaml` to `secrets.yaml` and fill it in. Keep `cola_brain.h` in the same folder as `colacontrol.yaml`.
 3. In `colacontrol.yaml`, replace the two plug addresses with your own.
 4. Plug in the ESP32 and run `esphome run colacontrol.yaml`.
 5. Calibrate the soil probes: note the reading in dry air, then in water, and put both in the file.

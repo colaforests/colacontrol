@@ -1,6 +1,6 @@
-# ColaControl Station v0.1  -  Cola Forests  -  colaforests.com
+# ColaControl Station v0.2  -  Cola Forests  -  colaforests.com
 # One ESP32 reads the tent, shows it on a screen, and switches two plug-in devices.
-# NOT YET TESTED ON HARDWARE. Low voltage only: this board never touches wall power.
+# The rules live in cola_brain.h and pass 38 automated checks. NOT YET TESTED ON HARDWARE. Low voltage only: this board never touches wall power.
 #
 # Wiring (ESP32 DevKit, WROOM module)
 #   I2C sensors   SDA=GPIO21  SCL=GPIO22  3V3  GND   (SCD41, SHT31, BH1750, MLX90614)
@@ -19,6 +19,15 @@ substitutions:
 esphome:
   name: colacontrol
   friendly_name: ColaControl
+  includes:
+    - cola_brain.h
+  on_boot:
+    priority: -100
+    then:                     # a restart must never leave the humidifier running
+      - wait_until:
+          condition: wifi.connected
+          timeout: 120s
+      - script.execute: mist_plug_off
 
 esp32:
   board: esp32dev
@@ -104,6 +113,22 @@ switch:
     id: auto_mode
     optimistic: true
     restore_mode: ALWAYS_OFF   # after a power cut, a person turns it back on
+    on_turn_off:
+      - script.execute: mist_plug_off   # hands off means no mist. The fan stays as it was.
+  - platform: template
+    name: "Show Fahrenheit"
+    id: use_f
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+script:
+  - id: mist_plug_off
+    mode: restart
+    then:
+      - http_request.post:
+          url: !lambda 'return std::string("${humidifier_plug}/turn_off");'
+          on_error:
+            - lambda: 'id(mist_fail) = 3;'
 
 # ---------- sensors ----------
 sensor:
@@ -177,13 +202,7 @@ sensor:
     unit_of_measurement: "kPa"
     accuracy_decimals: 2
     update_interval: 30s
-    lambda: |-
-      // How hard the air pulls water from the leaf (Tetens equation, kPa).
-      auto svp = [](float t) { return 0.6108f * expf(17.27f * t / (t + 237.3f)); };
-      float t = id(air_temp).state, rh = id(air_rh).state, leaf = id(leaf_temp).state;
-      if (isnan(t) || isnan(rh)) return NAN;
-      if (isnan(leaf)) leaf = t;
-      return svp(leaf) - svp(t) * rh / 100.0f;
+    lambda: 'return cola::vpd(id(air_temp).state, id(air_rh).state, id(leaf_temp).state);'
 
 binary_sensor:
   - platform: gpio
@@ -206,54 +225,59 @@ binary_sensor:
     on_press:
       - switch.toggle: auto_mode
 
+  - platform: template
+    name: "Alarm"
+    id: alarm_on
+    device_class: problem
+
 text_sensor:
   - platform: template
     name: "Status"
     id: status_text
 
-# ---------- the brain: runs once a minute ----------
+# ---------- the brain: runs once a minute. Rules are in cola_brain.h ----------
 globals:
-  - id: fan_on
-    type: bool
-    initial_value: "false"
-  - id: mist_on
-    type: bool
-    initial_value: "false"
+  - id: fan_fail               # missed plug commands in a row
+    type: int
+    initial_value: "0"
+  - id: mist_fail
+    type: int
+    initial_value: "0"
 
 interval:
   - interval: 60s
     startup_delay: 30s
     then:
       - lambda: |-
-          float t = id(air_temp).state, rh = id(air_rh).state;
-          if (isnan(t) || isnan(rh)) {
-            // Lost the canopy sensor: vent the tent and stop adding water.
-            id(fan_on) = true;
-            id(mist_on) = false;
-            id(status_text).publish_state("SENSOR LOST");
-            return;
-          }
-          if (t > id(max_temp).state || rh > id(max_rh).state) id(fan_on) = true;
-          else if (t < id(max_temp).state - 1.0f && rh < id(max_rh).state - 4.0f) id(fan_on) = false;
-          if (rh < id(min_rh).state) id(mist_on) = true;
-          else if (rh > id(min_rh).state + 4.0f) id(mist_on) = false;
-          if (id(fan_on) || id(leak).state) id(mist_on) = false;
-          id(status_text).publish_state(id(leak).state ? "WATER ON FLOOR" : id(fan_on) ? "VENTING" : id(mist_on) ? "MISTING" : "STEADY");
+          cola::Settings s;
+          s.max_temp = id(max_temp).state; s.max_rh = id(max_rh).state; s.min_rh = id(min_rh).state;
+          cola::brain().step(millis(), id(air_temp).state, id(air_rh).state, id(leak).state, s);
+          bool offline = id(auto_mode).state && (id(fan_fail) >= 3 || id(mist_fail) >= 3);
+          id(status_text).publish_state(offline ? "PLUG OFFLINE" : cola::text(cola::brain().status));
+          id(alarm_on).publish_state(offline || cola::is_alarm(cola::brain().status));
       - if:
           condition:
             switch.is_on: auto_mode
           then:
             - http_request.post:
-                url: !lambda 'return std::string("${exhaust_plug}") + (id(fan_on) ? "/turn_on" : "/turn_off");'
+                url: !lambda 'return std::string("${exhaust_plug}") + (cola::brain().fan ? "/turn_on" : "/turn_off");'
+                on_response:
+                  - lambda: 'id(fan_fail) = response->status_code == 200 ? 0 : id(fan_fail) + 1;'
+                on_error:
+                  - lambda: 'id(fan_fail)++;'
             - http_request.post:
-                url: !lambda 'return std::string("${humidifier_plug}") + (id(mist_on) ? "/turn_on" : "/turn_off");'
+                url: !lambda 'return std::string("${humidifier_plug}") + (cola::brain().mist ? "/turn_on" : "/turn_off");'
+                on_response:
+                  - lambda: 'id(mist_fail) = response->status_code == 200 ? 0 : id(mist_fail) + 1;'
+                on_error:
+                  - lambda: 'id(mist_fail)++;'
 
 # ---------- the screen ----------
 font:
   - file: "gfonts://Montserrat@700"
     id: f_big
     size: 34
-    glyphs: "0123456789.-%°C "
+    glyphs: "0123456789.-%°CF "
   - file: "gfonts://Montserrat@500"
     id: f_small
     size: 15
@@ -280,14 +304,17 @@ display:
         if (isnan(v)) it.print(x, y + 16, id(f_big), id(red), "--");
         else it.printf(x, y + 16, id(f_big), Color::WHITE, fmt, v);
       };
+      bool f = id(use_f).state;
+      const char *u = f ? "°F" : "°C";
+      auto deg = [f](float c) { return f ? c * 1.8f + 32 : c; };
       it.fill(Color::BLACK);
       it.print(10, 6, id(f_small), id(green), "COLACONTROL");
       it.print(310, 6, id(f_small), id(auto_mode).state ? id(green) : id(grey), TextAlign::TOP_RIGHT, id(auto_mode).state ? "AUTO" : "WATCH ONLY");
-      big(10, 32, "Air", "%.1f°C", id(air_temp).state);
+      big(10, 32, "Air", f ? "%.1f°F" : "%.1f°C", deg(id(air_temp).state));
       big(170, 32, "Humidity", "%.0f%%", id(air_rh).state);
       big(10, 96, "Leaf VPD kPa", "%.2f", id(vpd).state);
       big(170, 96, "CO2 ppm", "%.0f", id(co2).state);
-      it.printf(10, 162, id(f_small), Color::WHITE, "Soil A %.0f%%   Soil B %.0f%%   Water %.1f°C", id(soil_a).state, id(soil_b).state, id(water_temp).state);
-      it.printf(10, 184, id(f_small), Color::WHITE, "Leaf %.1f°C   Light %.0f lx", id(leaf_temp).state, id(lux).state);
-      bool bad = id(leak).state || isnan(id(air_temp).state);
+      it.printf(10, 162, id(f_small), Color::WHITE, "Soil A %.0f%%   Soil B %.0f%%   Water %.1f%s", id(soil_a).state, id(soil_b).state, deg(id(water_temp).state), u);
+      it.printf(10, 184, id(f_small), Color::WHITE, "Leaf %.1f%s   Light %.0f lx", deg(id(leaf_temp).state), u, id(lux).state);
+      bool bad = id(alarm_on).state;
       it.print(10, 212, id(f_small), bad ? id(red) : id(green), id(status_text).state.c_str());
