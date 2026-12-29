@@ -26,12 +26,15 @@ int main() {
   { Brain b; b.step(0, 24, NAN, false, s); OK(b.fan && !b.mist); b.step(M, 24, 0, false, s); OK(b.fan && !b.mist); }
   { Brain b; int runs = 0; for (uint32_t m = 0; m < 120; m++) { b.step(m * M, 24, 30, false, s); runs += b.mist; }  // empty tank
     OK(runs <= 45); OK(runs >= 30); b.step(20 * M, 24, 30, false, s); }
-  { Brain b; for (uint32_t m = 0; m <= 16; m++) b.step(m * M, 24, 30, false, s); OK(!b.mist && b.status == Status::MIST_NOT_WORKING); }
-  { Brain b; for (uint32_t m = 0; m <= 10; m++) b.step(m * M, 34, 50, false, s); OK(b.fan && b.status == Status::TOO_HOT); }
+  { Brain b; for (uint32_t m = 0; m <= 16; m++) b.step(m * M, 24, 30, false, s);
+    OK(!b.mist && b.status == Status::MIST_NOT_WORKING); }
+  { Brain b; for (uint32_t m = 0; m <= 10; m++) b.step(m * M, 34, 50, false, s);
+    OK(b.fan && b.status == Status::TOO_HOT); }
   { Brain b; Settings x; x.min_rh = 62; b.step(0, 24, 50, false, x); OK(!b.mist && b.status == Status::CHECK_SETTINGS);
     x.min_rh = NAN; b.step(M, 24, 50, false, x); OK(!b.mist); }
   { Brain b; uint32_t t0 = 0xFFFFFFFFu - M; b.step(t0, 24, 30, false, s); OK(b.mist);                                // clock rollover
-    for (uint32_t m = 1; m <= 16; m++) b.step(t0 + m * M, 24, 30, false, s); OK(!b.mist); }
+    for (uint32_t m = 1; m <= 16; m++) b.step(t0 + m * M, 24, 30, false, s);
+    OK(!b.mist); }
   OK(std::fabs(vpd(25, 60, 25) - 1.267f) < 0.01f); OK(std::fabs(vpd(25, 60, NAN) - 1.267f) < 0.01f); OK(std::isnan(vpd(NAN, 60, 25)));
 
   // A pretend tent for three days: lights heat it, plants wet it, fan and mist push back.
